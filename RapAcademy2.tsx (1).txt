@@ -1,0 +1,884 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  AudioWaveform, Sparkles, Zap, Target, Library, Save, Download, 
+  Trash2, Plus, CheckCircle2, ChevronRight, Layout, Info, 
+  Search, Sliders, Play, Square, Loader2, Cpu, Edit3, 
+  PlusSquare, RefreshCw, X, Lightbulb, List, ClipboardList,
+  Music, Activity, Flame, Database, MoreVertical, Copy, Send
+} from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
+import { useRapEngineStore, useRepositoryStore, useEditorStore, useAccentStore } from '../store';
+import { geminiService } from '../services/geminiService';
+
+// Constants for Techniques (Simplified/Condensed for the store)
+const CHS = [
+    {
+      cat: "Phonetic Engineering",
+      id: "phonetic",
+      techs: [
+        { id: "alliteration", name: "الجناس الاستهلالي", en: "Alliteration", desc: "تكرار نفس الحرف الساكن في بداية الكلمات المتجاورة.", ex: "سيف ساطع يسل في ساحة السلم" },
+        { id: "assonance", name: "السجع الصوتي", en: "Assonance", desc: "تكرار أصوات العلة المتشابهة لخلق رنين داخلي.", ex: "نور يلوح في أفق الروح" },
+        { id: "consonance", name: "التناغم الصامت", en: "Consonance", desc: "تكرار الحروف الساكنة في آخر الكلمات.", ex: "قلب صلب طلب غلب" }
+      ]
+    },
+    {
+      cat: "Semantic Structures",
+      id: "semantic",
+      techs: [
+        { id: "metaphor", name: "الاستعارة", en: "Metaphor", desc: "وصف شيء من خلال شيء آخر لا علاقة له به منطقياً.", ex: "لساني صاروخ يمزق جدار الصمت" },
+        { id: "hyperbole", name: "المبالغة", en: "Hyperbole", desc: "تضخيم الحقيقة لإبراز المعنى وقوة التأثير.", ex: "صوتي يهز الجبال ويوقف الشلال" }
+      ]
+    }
+];
+
+function FlowEngineerLab({ grid, setGrid, templates, setTemplates, activeTemplate, setActiveTemplate, validation, setValidation, selectedCellIdx, setSelectedCellIdx, isGenerating, setIsGenerating, generatedLines, setGeneratedLines, onExportToWorkshop }: any) {
+  const TYPE_COLORS: Record<string, string> = { S: "#3b82f6", H: "#f59e0b", SH: "#a855f7", R: "#64748b" };
+  const STRESS_COLORS: Record<string, string> = { "+": "#f59e0b", "!": "#ef4444", "-": "#64748b" };
+  const PHON_OPTIONS = ["شفوي","أسناني","لثوي","حنكي","طبقي","لهوي","حلقي","حنجري","احتكاكي","انفجاري","مجهور","مهموس","صفير","تفخيم"];
+  const RHYME_GROUPS = ["A","B","C","D","E"];
+
+  // Real-time Validation & Layer Synthesis
+  useEffect(() => {
+    const rhythmicStr = grid.map(c => c.type).join(".");
+    const issues: string[] = [];
+    let score = 100;
+
+    // L4: Stress alignment check (downbeats at 0,4,8,12 should ideally be + or !)
+    [0,4,8,12].forEach(beat => {
+      if (grid[beat].type !== "R" && grid[beat].stress === "-") {
+        issues.push(`الضربة ${beat/4 + 1} (موقع ${beat}) تفتقد للنبر الوزني/الإيقاعي.`);
+        score -= 5;
+      }
+    });
+
+    // L5: Rhyme group consistency
+    const rhymeMap: Record<string, string[]> = {};
+    grid.forEach(c => {
+      if (c.rhyme_group) {
+        rhymeMap[c.rhyme_group] = rhymeMap[c.rhyme_group] || [];
+        rhymeMap[c.rhyme_group].push(c.phon_class.join(",") || "غير محدد");
+      }
+    });
+    Object.entries(rhymeMap).forEach(([grp, classes]) => {
+      const unique = new Set(classes);
+      if (unique.size > 1) {
+        issues.push(`مجموعة القافية "${grp}" تحتوي على تباين في الصفات الصوتية.`);
+        score -= 10;
+      }
+    });
+
+    // L3: Weight balance
+    const hCount = grid.filter(c => c.type === "H" || c.type === "SH").length;
+    if (hCount > 12) { issues.push("كثافة المقاطع الثقيلة عالية جداً قد تُثقل التدفق."); score -= 10; }
+    if (hCount < 4 && grid.filter(c=>c.type!=="R").length > 6) { issues.push("نقص المقاطع الثقيلة قد يفقد البار وزنه."); score -= 5; }
+
+    setValidation({
+      score: Math.max(0, score),
+      issues,
+      rhythmicString: rhythmicStr,
+      metricalHint: hCount > 8 ? "يقترب من مستفعلن/فاعلاتن" : hCount > 5 ? "يقترب من فاعلن/مفاعيلن" : "تدفق حر/سردي"
+    });
+  }, [grid]);
+
+  const updateCell = (idx: number, field: string, value: any) => {
+    const newGrid = [...grid];
+    newGrid[idx] = { ...newGrid[idx], [field]: value };
+    setGrid(newGrid);
+  };
+
+  const saveTemplate = () => {
+    const tpl = {
+      id: `FLW_${Date.now().toString().slice(-4)}`,
+      created: new Date().toLocaleString(),
+      grid: [...grid],
+      rhythmic_string: validation.rhythmicString,
+      metrical_hint: validation.metricalHint,
+      score: validation.score
+    };
+    setTemplates(prev => [tpl, ...prev]);
+    setActiveTemplate(tpl);
+  };
+
+  const loadTemplate = (tpl: any) => {
+    setGrid(tpl.grid);
+    setActiveTemplate(tpl);
+    setSelectedCellIdx(null);
+  };
+
+  const handleGenerateFromTemplate = async () => {
+    if (isGenerating) return;
+    setIsGenerating(true);
+    setGeneratedLines([]);
+    try {
+      const constraints = grid.filter((c: any) => c.type !== "R").map((c: any) => 
+        `موقع ${c.pos}: وزن ${c.type}, نبر ${c.stress}, صوت [${c.phon_class.join("|") || "حر"}], قافية ${c.rhyme_group || "لا"}`
+      ).join("\n");
+      
+      const prompt = `
+أنت مهندس تدفق راب عربي متقدم (Flow Architect).
+لديك قالب إيقاعي-صوتي دقيق مكون من 16 خلية (شبكة 4/4).
+القيود البنيوية:
+${constraints}
+
+المطلوب: توليد 3 أسطر راب عربية مختلفة تماماً في المعنى، لكنها تلتزم حرفياً بـ:
+1. تسلسل الأوزان (S/H/SH) في المواقع المحددة.
+2. مواضع النبر (+/!) تتطابق مع الكلمات المختارة.
+3. الصفات الصوتية (phon_class) تُحفظ في المواقع المقيدة.
+4. مجموعات القافية تتطابق صوتياً في النهاية.
+
+أجب بـ JSON فقط:
+{ "lines": ["سطر 1", "سطر 2", "سطر 3"] }
+      `;
+      const res: any = await geminiService.generateBars({ prompt });
+      // generateBars already parses JSON and returns an array based on suggestions/results/lines if we fix it there, 
+      // or we handle the fact it return an array here.
+      if (Array.isArray(res)) {
+        setGeneratedLines(res);
+      } else if (res && res.lines) {
+        setGeneratedLines(res.lines);
+      } else {
+        setGeneratedLines([]);
+      }
+    } catch (e) {
+      setGeneratedLines(["فشل التوليد. تأكد من وضوح القيود أو بسّط القالب."]);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  return (
+    <div className="flex-1 flex flex-col gap-5 h-full overflow-hidden">
+      {/* Top Bar: Controls & Template Info */}
+      <div className="flex items-center justify-between bg-bg-surface/30 border border-border-default p-3 rounded-2xl">
+        <div className="flex items-center gap-4">
+          <div className="w-10 h-10 rounded-xl bg-purple-500/10 border border-purple-500/30 flex items-center justify-center text-purple-400">
+            <AudioWaveform className="w-5 h-5" />
+          </div>
+          <div>
+            <h3 className="text-sm font-bold text-text-primary">مهندس الفلو (Flow Engineer)</h3>
+            <p className="text-[9px] text-text-muted font-mono">L1-L5 Template Engine • 16-Step Grid</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button onClick={saveTemplate} className="px-3 py-1.5 bg-purple-500/20 text-purple-400 border border-purple-500/30 rounded-lg text-[10px] font-bold hover:bg-purple-500/30 transition-all flex items-center gap-1.5">
+            <Save className="w-3.5 h-3.5" /> حفظ القالب
+          </button>
+          <button onClick={handleGenerateFromTemplate} disabled={isGenerating} className={`px-3 py-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1.5 transition-all ${isGenerating ? 'bg-bg-elevated text-text-muted' : 'bg-gold-400 text-bg-base hover:bg-gold-300 shadow-lg shadow-gold-400/10'}`}>
+            {isGenerating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+            توليد مطابق للقالب
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 flex gap-5 overflow-hidden">
+        {/* LEFT: Template Library */}
+        <div className="w-64 shrink-0 flex flex-col gap-3 bg-bg-surface/20 border border-border-default rounded-2xl p-3 overflow-y-auto custom-scrollbar">
+          <div className="text-[10px] font-bold tracking-widest text-text-muted uppercase mb-1">مكتبة القوالب</div>
+          {templates.length === 0 ? (
+            <div className="text-[10px] text-text-muted text-center py-8 opacity-50">لا توجد قوالب محفوظة بعد</div>
+          ) : (
+            templates.map((t: any) => (
+              <button
+                key={t.id}
+                onClick={() => loadTemplate(t)}
+                className={`w-full text-right p-3 rounded-xl border transition-all ${activeTemplate?.id === t.id ? 'bg-purple-500/10 border-purple-500/40' : 'bg-bg-base/30 border-border-default hover:border-purple-500/30'}`}
+              >
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[10px] font-bold text-text-primary">{t.id}</span>
+                  <span className="text-[8px] font-mono px-1.5 py-0.5 rounded bg-bg-elevated border border-border-default text-text-muted">{t.score}%</span>
+                </div>
+                <p className="text-[9px] text-text-muted font-mono truncate">{t.rhythmic_string}</p>
+                <p className="text-[8px] text-purple-400/70 mt-1">{t.metrical_hint}</p>
+              </button>
+            ))
+          )}
+        </div>
+
+        {/* CENTER: 16-Step Grid Editor */}
+        <div className="flex-1 flex flex-col gap-4 overflow-hidden">
+          <div className="bg-bg-surface/10 border border-border-default rounded-2xl p-4 overflow-x-auto custom-scrollbar">
+            <div className="flex gap-2 min-w-[800px]">
+              {grid.map((cell: any, i: number) => {
+                const isDownbeat = i % 4 === 0;
+                const isSelected = selectedCellIdx === i;
+                return (
+                  <motion.button
+                    key={i}
+                    whileHover={{ scale: 1.05 }}
+                    whileTap={{ scale: 0.95 }}
+                    onClick={() => setSelectedCellIdx(i)}
+                    className={`flex-1 min-w-[48px] h-24 rounded-xl border flex flex-col items-center justify-center gap-1 transition-all relative ${
+                      isSelected ? 'ring-2 ring-purple-500 bg-purple-500/10' : 'bg-bg-base/40 hover:bg-bg-base/60'
+                    } ${isDownbeat ? 'border-l-2 border-l-gold-400/50' : 'border-border-default/50'}`}
+                  >
+                    <span className="text-[8px] font-mono text-text-muted/50 absolute top-1 left-2">{i}</span>
+                    {cell.type !== "R" ? (
+                      <>
+                        <span className="text-xs font-black" style={{ color: TYPE_COLORS[cell.type] }}>{cell.type}</span>
+                        <span className="text-[10px] font-bold" style={{ color: STRESS_COLORS[cell.stress] }}>{cell.stress}</span>
+                        {cell.rhyme_group && (
+                          <span className="text-[7px] font-bold px-1 py-0.5 rounded bg-purple-500/20 text-purple-400 border border-purple-500/30">{cell.rhyme_group}</span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-[10px] text-text-muted/30 font-mono">REST</span>
+                    )}
+                    {isDownbeat && <div className="absolute -bottom-1 w-1.5 h-1.5 rounded-full bg-gold-400/60" />}
+                  </motion.button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Cell Editor Panel */}
+          {selectedCellIdx !== null && (
+            <motion.div
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="bg-bg-surface/20 border border-border-default rounded-2xl p-4 grid grid-cols-5 gap-3"
+            >
+              <div className="space-y-1">
+                <label className="text-[9px] font-bold text-text-muted uppercase">الوزن (L3)</label>
+                <select value={grid[selectedCellIdx].type} onChange={e => updateCell(selectedCellIdx, "type", e.target.value)} className="w-full bg-bg-base/50 border border-border-default rounded-lg p-2 text-xs text-text-primary outline-none focus:border-purple-500/50">
+                  <option value="S">خفيف (S)</option>
+                  <option value="H">ثقيل (H)</option>
+                  <option value="SH">فائق (SH)</option>
+                  <option value="R">راحة (R)</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[9px] font-bold text-text-muted uppercase">النبر (L4)</label>
+                <select value={grid[selectedCellIdx].stress} onChange={e => updateCell(selectedCellIdx, "stress", e.target.value)} className="w-full bg-bg-base/50 border border-border-default rounded-lg p-2 text-xs text-text-primary outline-none focus:border-purple-500/50">
+                  <option value="+">قوي (+)</option>
+                  <option value="!">معاكس (!)</option>
+                  <option value="-">ضعيف (-)</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[9px] font-bold text-text-muted uppercase">القافية (L5)</label>
+                <select value={grid[selectedCellIdx].rhyme_group || ""} onChange={e => updateCell(selectedCellIdx, "rhyme_group", e.target.value || null)} className="w-full bg-bg-base/50 border border-border-default rounded-lg p-2 text-xs text-text-primary outline-none focus:border-purple-500/50">
+                  <option value="">لا شيء</option>
+                  {RHYME_GROUPS.map(g => <option key={g} value={g}>مجموعة {g}</option>)}
+                </select>
+              </div>
+              <div className="col-span-2 space-y-1">
+                <label className="text-[9px] font-bold text-text-muted uppercase">الصفات الصوتية (L5)</label>
+                <div className="flex flex-wrap gap-1 max-h-16 overflow-y-auto custom-scrollbar p-1 bg-bg-base/30 rounded-lg border border-border-default/50">
+                  {PHON_OPTIONS.map(p => (
+                    <button
+                      key={p}
+                      onClick={() => {
+                        const current = grid[selectedCellIdx].phon_class;
+                        updateCell(selectedCellIdx, "phon_class", current.includes(p) ? current.filter((x:string)=>x!==p) : [...current, p]);
+                      }}
+                      className={`text-[8px] px-2 py-1 rounded border transition-all ${
+                        grid[selectedCellIdx].phon_class.includes(p) ? 'bg-purple-500/20 text-purple-400 border-purple-500/40' : 'bg-bg-base/50 text-text-muted border-border-default hover:border-text-muted/50'
+                      }`}
+                    >
+                      {p}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </motion.div>
+          )}
+
+          {/* Generated Lines */}
+          {generatedLines.length > 0 && (
+            <motion.div initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }} className="bg-bg-surface/10 border border-border-default rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[10px] font-bold text-gold-400 flex items-center gap-2"><Sparkles className="w-3.5 h-3.5" /> نتائج المطابقة الهيكلية</span>
+                <button onClick={() => setGeneratedLines([])} className="text-text-muted hover:text-text-primary"><X className="w-3.5 h-3.5" /></button>
+              </div>
+              <div className="grid grid-cols-1 gap-2">
+                {generatedLines.map((line: string, i: number) => (
+                  <div key={i} className="flex items-center justify-between p-3 bg-bg-base/40 border border-border-default rounded-xl group hover:border-gold-400/30 transition-all">
+                    <p className="text-sm font-bold text-text-primary leading-relaxed text-right flex-1">{line}</p>
+                    <button onClick={() => onExportToWorkshop(line)} className="shrink-0 mr-3 text-[9px] font-bold text-text-muted hover:text-gold-400 flex items-center gap-1 transition-colors">
+                      <Send className="w-3 h-3" /> للورشة
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </motion.div>
+          )}
+        </div>
+
+        {/* RIGHT: Analysis & Feedback Panel */}
+        <div className="w-72 shrink-0 flex flex-col gap-3 bg-bg-surface/20 border border-border-default rounded-2xl p-4 overflow-y-auto custom-scrollbar">
+          <div className="text-[10px] font-bold tracking-widest text-text-muted uppercase mb-1">التحقق الطبقي (L1-L5)</div>
+          
+          <div className="flex items-center gap-3 p-3 bg-bg-base/30 rounded-xl border border-border-default">
+            <div className="w-12 h-12 rounded-full border-2 flex items-center justify-center text-lg font-black" style={{ borderColor: `${validation.score >= 80 ? '#10b981' : validation.score >= 50 ? '#f59e0b' : '#ef4444'}44`, color: validation.score >= 80 ? '#10b981' : validation.score >= 50 ? '#f59e0b' : '#ef4444' }}>
+              {validation.score}%
+            </div>
+            <div className="flex-1">
+              <div className="text-[10px] font-bold text-text-primary">درجة السلامة الهيكلية</div>
+              <div className="text-[9px] text-text-muted font-mono mt-0.5">{validation.metricalHint}</div>
+            </div>
+          </div>
+
+          <div className="p-3 bg-bg-base/30 rounded-xl border border-border-default space-y-2">
+            <div className="text-[9px] font-bold text-text-muted uppercase">السلسلة الإيقاعية المجردة</div>
+            <div className="text-[10px] font-mono text-purple-400 bg-bg-base/50 p-2 rounded border border-border-default/50 break-all leading-relaxed">
+              {validation.rhythmicString}
+            </div>
+          </div>
+
+          {validation.issues.length > 0 && (
+            <div className="p-3 bg-quality-low/5 border border-quality-low/20 rounded-xl space-y-2">
+              <div className="text-[9px] font-bold text-quality-low uppercase flex items-center gap-1.5"><Activity className="w-3.5 h-3.5" /> ملاحظات الضبط</div>
+              {validation.issues.map((iss: string, i: number) => (
+                <p key={i} className="text-[9px] text-text-secondary leading-relaxed border-b border-border-default/30 pb-1.5 last:border-0 last:pb-0">{iss}</p>
+              ))}
+            </div>
+          )}
+
+          <div className="p-3 bg-purple-500/5 border border-purple-500/10 rounded-xl space-y-2 mt-auto">
+            <div className="text-[9px] font-bold text-purple-400 uppercase flex items-center gap-1.5"><Lightbulb className="w-3.5 h-3.5" /> دليل التطبيق</div>
+            <p className="text-[9px] text-text-secondary leading-relaxed">
+              • الخلايا الذهبية الحدود = Downbeats (1,2,3,4)<br/>
+              • S=خفيف، H=ثقيل، SH=فائق، R=صمت<br/>
+              • النبر المعاكس (!) يخلق Syncopation<br/>
+              • مجموعات القافية تربط النهايات صوتياً لا حرفياً
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export const RapAcademy2 = () => {
+  const [activeTab, setActiveTab] = useState<'studio' | 'workshop' | 'library' | 'flow-engineer'>('studio');
+  const { blueprint } = useRapEngineStore();
+  const { bars: workshopBars, setBars: setWorkshopBars } = useEditorStore();
+  const { bars: repoBars } = useRepositoryStore();
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  // Flow Engineer State
+  const [flowTemplates, setFlowTemplates] = useState<any[]>([]);
+  const [activeFlowTemplate, setActiveFlowTemplate] = useState<any>(null);
+  const [flowGrid, setFlowGrid] = useState<any[]>(
+    Array(16).fill(null).map((_, i) => ({
+      pos: i, type: "R", stress: "-", phon_class: [], rhyme_group: null, text: ""
+    }))
+  );
+  const [flowValidation, setFlowValidation] = useState<{score: number, issues: string[], rhythmicString: string, metricalHint: string}>({
+    score: 0, issues: [], rhythmicString: "", metricalHint: ""
+  });
+  const [isFlowGenerating, setIsFlowGenerating] = useState(false);
+  const [flowGeneratedLines, setFlowGeneratedLines] = useState<string[]>([]);
+  const [selectedCellIdx, setSelectedCellIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (blueprint && activeTab === 'studio') {
+      setActiveTab('workshop');
+    }
+  }, [blueprint]);
+
+  return (
+    <div className="flex-1 flex flex-col bg-bg-base text-text-primary h-full overflow-hidden p-6 gap-6 rtl font-sans">
+      {/* Header & Nav */}
+      <div className="flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-4">
+          <div className="w-12 h-12 rounded-2xl bg-gold-400 flex items-center justify-center shadow-glow">
+            <Library className="text-bg-base w-6 h-6" />
+          </div>
+          <div>
+            <h1 className="text-xl font-black tracking-tighter uppercase italic">RAP ACADEMY v2.0</h1>
+            <div className="flex items-center gap-2">
+              <div className="w-2 h-2 rounded-full bg-gold-400 animate-pulse" />
+              <span className="text-[10px] text-text-muted font-bold uppercase tracking-widest">Neural Training Environment</span>
+            </div>
+          </div>
+        </div>
+
+        <nav className="flex bg-bg-surface/50 p-1.5 rounded-2xl border border-border-default backdrop-blur-md">
+          {[
+            { id: 'studio', name: 'استوديو التحليل', icon: AudioWaveform },
+            { id: 'flow-engineer', name: 'مهندس الفلو', icon: AudioWaveform },
+            { id: 'workshop', name: 'ورشة البروتوكول', icon: Cpu },
+            { id: 'library', name: 'مكتبة التقنيات', icon: Library }
+          ].map(t => (
+            <button
+              key={t.id}
+              onClick={() => setActiveTab(t.id as any)}
+              className={`px-6 py-2.5 rounded-xl text-xs font-bold flex items-center gap-3 transition-all ${activeTab === t.id ? 'bg-gold-400 text-bg-base shadow-lg' : 'text-text-muted hover:text-text-primary'}`}
+            >
+              <t.icon className="w-4 h-4" /> {t.name}
+            </button>
+          ))}
+        </nav>
+      </div>
+
+      <div className="flex-1 overflow-hidden">
+        <AnimatePresence mode="wait">
+          {activeTab === 'studio' && <StudioView key="studio" />}
+          {activeTab === 'flow-engineer' && (
+            <motion.div
+              key="flow-engineer"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              className="flex h-full gap-6"
+            >
+              <FlowEngineerLab
+                grid={flowGrid}
+                setGrid={setFlowGrid}
+                templates={flowTemplates}
+                setTemplates={setFlowTemplates}
+                activeTemplate={activeFlowTemplate}
+                setActiveTemplate={setActiveFlowTemplate}
+                validation={flowValidation}
+                setValidation={setFlowValidation}
+                selectedCellIdx={selectedCellIdx}
+                setSelectedCellIdx={setSelectedCellIdx}
+                isGenerating={isFlowGenerating}
+                setIsGenerating={setIsFlowGenerating}
+                generatedLines={flowGeneratedLines}
+                setGeneratedLines={setFlowGeneratedLines}
+                onExportToWorkshop={(text: string) => {
+                  const newBar = { id: crypto.randomUUID(), text, original: text };
+                  setWorkshopBars([...workshopBars, newBar]);
+                  setActiveTab("workshop");
+                  setActiveIdx(workshopBars.length);
+                }}
+              />
+            </motion.div>
+          )}
+          {activeTab === 'workshop' && <ProtocolWorkshopView key="workshop" bars={workshopBars} setBars={setWorkshopBars} repoBars={repoBars} activeIdx={activeIdx} setActiveIdx={setActiveIdx} blueprint={blueprint} />}
+          {activeTab === 'library' && <LibraryView key="library" />}
+        </AnimatePresence>
+      </div>
+    </div>
+  );
+};
+
+const StudioView = () => (
+  <motion.div 
+    initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }}
+    className="h-full flex flex-col items-center justify-center text-center max-w-2xl mx-auto space-y-8"
+  >
+    <div className="w-32 h-32 rounded-[2.5rem] bg-bg-elevated border-2 border-border-default border-dashed flex items-center justify-center text-5xl group hover:border-gold-400/50 transition-all cursor-pointer">
+      <div className="group-hover:scale-110 transition-transform duration-500">🎹</div>
+    </div>
+    <div className="space-y-4">
+      <h2 className="text-3xl font-black text-text-primary tracking-tight">استوديو تحليل البيئة الموسيقية</h2>
+      <p className="text-text-secondary leading-relaxed font-medium">
+        قم برفع "البيت" الموسيقي في التبويب الرئيسي ليتم استخراج البصمة الإيقاعية (Beat Fingerprint). سيقوم النظام تلقائياً بإنشاء "بروتوكول تنفيذ" يوجهك لكتابة أفضل تدفق (Flow) ممكن لهذا اللحن.
+      </p>
+    </div>
+    <div className="grid grid-cols-3 gap-4 w-full">
+      {['تحليل BPM', 'كشف المزاج', 'كثافة المقاطع'].map(f => (
+        <div key={f} className="p-4 bg-bg-surface/50 border border-border-default rounded-2xl flex flex-col items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-gold-400 opacity-20" />
+          <span className="text-[10px] font-bold text-text-muted uppercase tracking-widest">{f}</span>
+        </div>
+      ))}
+    </div>
+  </motion.div>
+);
+
+function ProtocolWorkshopView({ bars, setBars, repoBars, activeIdx, setActiveIdx, blueprint }: any) {
+  const [viewMode, setViewMode] = useState<'list' | 'blueprint'>('blueprint');
+  const [applyingAI, setApplyingAI] = useState(false);
+  const [selectedTech, setSelectedTech] = useState<any>(null);
+  const [showFlash, setShowFlash] = useState(false);
+  const [isTyping, setIsTyping] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [showGenerativeModal, setShowGenerativeModal] = useState(false);
+  const [generativeSuggestions, setGenerativeSuggestions] = useState<string[]>([]);
+  const isApplyingRef = useRef(false);
+
+  useEffect(() => {
+    if (blueprint) setViewMode('blueprint');
+  }, [blueprint]);
+
+  const currentBar = bars[activeIdx] || { text: "", original: "" };
+  const { updateBar } = useRepositoryStore();
+
+  const handleUpdateText = (val: string) => {
+    const newBars = [...bars];
+    if (!newBars[activeIdx]) newBars[activeIdx] = { id: crypto.randomUUID(), text: "", original: "" };
+    newBars[activeIdx].text = val;
+    setBars(newBars);
+  };
+
+  const handleGenerateAlternatives = async () => {
+    if (!currentBar.text.trim() || isGenerating) return;
+    setIsGenerating(true);
+    setShowGenerativeModal(true);
+    try {
+      const response: any = await geminiService.generateBars({ 
+        prompt: `البار الحالي: "${currentBar.text}". اقترح 3 بدائل قصيرة ومبتكرة بلهجة راب شارع قوية.` 
+      });
+      setGenerativeSuggestions(Array.isArray(response) ? response : (response.suggestions || []));
+    } catch (err) {
+      console.error(err);
+      setGenerativeSuggestions(["فشل التوليد"]);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const applyTechnique = async (tech: any) => {
+    if (!currentBar || isApplyingRef.current) return;
+    isApplyingRef.current = true;
+    setSelectedTech(tech);
+    setApplyingAI(true);
+    try {
+      const response = await geminiService.improveRapAcademy(currentBar.text, `• ${tech.name}: ${tech.desc}`);
+      if (response.improvements?.[0]) {
+        const newText = response.improvements[0].rewrite;
+        setShowFlash(true);
+        setIsTyping(true);
+        handleUpdateText("");
+        await new Promise(r => setTimeout(r, 400));
+        handleUpdateText(newText);
+        setIsTyping(false);
+        setTimeout(() => setShowFlash(false), 2000);
+      }
+    } catch (e) { console.error(e); }
+    finally {
+      isApplyingRef.current = false;
+      setApplyingAI(false);
+    }
+  };
+
+  return (
+    <div className="h-full flex flex-col gap-6 overflow-hidden">
+      {/* Workshop Nav */}
+      <div className="flex items-center justify-between shrink-0 bg-bg-surface/30 p-2 rounded-2xl border border-border-default backdrop-blur-sm">
+        <div className="flex gap-1">
+          <button onClick={() => setViewMode('list')} className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-2 transition-all ${viewMode === 'list' ? 'bg-bg-elevated text-gold-400 border border-gold-400/30' : 'text-text-muted hover:text-text-primary'}`}><List className="w-3.5 h-3.5" /> List Mode</button>
+          <button onClick={() => setViewMode('blueprint')} className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-2 transition-all ${viewMode === 'blueprint' ? 'bg-bg-elevated text-gold-400 border border-gold-400/30' : 'text-text-muted hover:text-text-primary'}`}><ClipboardList className="w-3.5 h-3.5" /> Protocol Blueprint</button>
+        </div>
+        {blueprint && (
+          <div className="flex items-center gap-3 px-4 border-l border-border-default">
+            <div className="text-right">
+              <div className="text-[10px] font-black text-gold-400">{blueprint.beatType}</div>
+              <div className="text-[8px] font-mono text-text-muted">{blueprint.bpm} BPM</div>
+            </div>
+            <Activity className="w-5 h-5 text-quality-perfect animate-pulse" />
+          </div>
+        )}
+      </div>
+
+      <div className="flex-1 flex gap-8 overflow-hidden">
+        <div className="flex-1 overflow-hidden">
+          {viewMode === 'blueprint' ? (
+            <BlueprintWorksheet 
+              blueprint={blueprint} 
+              workshopBars={bars} 
+              setWorkshopBars={setBars} 
+              repoBars={repoBars}
+              activeIdx={activeIdx}
+              setActiveIdx={setActiveIdx}
+            />
+          ) : (
+            <div className="h-full flex gap-6">
+              {/* Standard Bar List View */}
+              <div className="w-72 shrink-0 bg-bg-surface/20 rounded-3xl border border-border-default p-4 flex flex-col gap-4 overflow-hidden">
+                <h4 className="text-[10px] font-black text-text-muted uppercase tracking-[0.2em] px-2">Work in Progress</h4>
+                <div className="flex-1 overflow-y-auto space-y-2 custom-scrollbar">
+                  {bars.map((b: any, i: number) => (
+                    <button
+                      key={b.id}
+                      onClick={() => setActiveIdx(i)}
+                      className={`w-full p-4 rounded-2xl border text-right transition-all group ${activeIdx === i ? 'bg-gold-400/10 border-gold-400/40 ring-1 ring-gold-400/20' : 'bg-bg-surface/50 border-transparent hover:border-border-default'}`}
+                    >
+                      <div className="text-[9px] font-mono opacity-40 mb-1">#{(i+1).toString().padStart(2, '0')}</div>
+                      <div className="text-xs font-bold line-clamp-1">{b.text || '...'}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Editor Area */}
+              <div className="flex-1 bg-bg-surface/10 rounded-[1.5rem] border border-border-default p-6 flex flex-col gap-6 overflow-hidden">
+                  <div className="relative group">
+                    <div className="absolute -top-3 -right-3 text-[10px] font-black text-gold-400 bg-bg-base px-3 py-1 rounded-full border border-gold-400/30 z-10 shadow-lg">BAR MODIFIER MODULE</div>
+                    <textarea 
+                      value={currentBar.text}
+                      onChange={(e) => handleUpdateText(e.target.value)}
+                      className="w-full h-32 bg-bg-base/40 border border-border-default rounded-[1.5rem] p-6 text-lg font-black text-text-primary outline-none focus:border-gold-400/50 transition-all resize-none text-right placeholder:text-text-muted/20"
+                      placeholder="ابدأ بكتابة البار هنا أو طبّق تقنية هندسية..."
+                    />
+                    
+                    <div className="absolute bottom-4 left-4 flex gap-2">
+                      <button 
+                        onClick={handleGenerateAlternatives}
+                        disabled={isGenerating}
+                        className="p-2.5 bg-bg-elevated border border-border-default rounded-xl text-gold-400 hover:scale-110 transition-all shadow-xl disabled:opacity-50"
+                      >
+                        {isGenerating ? <Loader2 className="w-5 h-5 animate-spin" /> : <Sparkles className="w-5 h-5" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex-1 p-6 bg-bg-base/20 border border-border-default/50 rounded-3xl overflow-y-auto custom-scrollbar">
+                     <h4 className="text-[10px] font-black text-gold-400 uppercase tracking-widest mb-4">AI Suggestions</h4>
+                     {generativeSuggestions.length > 0 ? (
+                       <div className="space-y-3">
+                         {generativeSuggestions.map((s: string, i: number) => (
+                           <div key={i} className="p-4 bg-bg-base/40 border border-border-default/30 rounded-2xl flex items-center justify-between group">
+                             <p className="text-xs font-bold">{s}</p>
+                             <button onClick={() => handleUpdateText(s)} className="p-2 opacity-0 group-hover:opacity-100 transition-all hover:bg-gold-400/10 rounded-lg"><PlusSquare className="w-4 h-4 text-gold-400" /></button>
+                           </div>
+                         ))}
+                       </div>
+                     ) : (
+                       <div className="h-full flex items-center justify-center text-[10px] text-text-muted italic">انقر على أيقونة النجوم لتوليد اقتراحات ذكية...</div>
+                     )}
+                  </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Permanent Techniques Sidebar */}
+        <div className="w-80 shrink-0 bg-bg-surface/30 border-r border-border-default p-6 flex flex-col gap-6 overflow-hidden rounded-[2.5rem]">
+           <div className="flex items-center justify-between shrink-0">
+             <div className="flex items-center gap-3">
+                <div className="w-8 h-8 rounded-lg bg-gold-400/10 border border-gold-400/30 flex items-center justify-center">
+                   <Library className="w-4 h-4 text-gold-400" />
+                </div>
+                <h4 className="text-[10px] font-black text-text-primary uppercase tracking-[0.2em]">Technique Arsenal</h4>
+             </div>
+           </div>
+           
+           <div className="flex-1 overflow-y-auto custom-scrollbar space-y-4 pr-1">
+             {CHS.flatMap(c => c.techs).map(t => (
+               <button 
+                 key={t.id} 
+                 onClick={() => applyTechnique(t)}
+                 className="w-full p-5 bg-bg-base/40 border border-border-default rounded-3xl hover:border-gold-400/30 transition-all text-right group relative overflow-hidden"
+               >
+                 <div className="absolute top-0 right-0 w-1 h-full bg-gold-400/0 group-hover:bg-gold-400 transition-all" />
+                 <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-black text-text-primary group-hover:text-gold-400">{t.name}</span>
+                    <Zap className="w-3.5 h-3.5 text-text-muted group-hover:text-gold-400" />
+                 </div>
+                 <p className="text-[10px] text-text-muted leading-relaxed group-hover:text-text-secondary transition-colors">{t.desc}</p>
+                 <div className="mt-3 pt-3 border-t border-border-default/10 text-[9px] text-gold-400/60 font-bold italic group-hover:text-gold-400">"{t.ex}"</div>
+               </button>
+             ))}
+           </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BlueprintWorksheet({ blueprint, workshopBars, setWorkshopBars, repoBars, activeIdx, setActiveIdx }: any) {
+  if (!blueprint) {
+    return (
+      <div className="h-full flex flex-col items-center justify-center p-12 opacity-40">
+        <Loader2 className="w-8 h-8 animate-spin mb-4" />
+        <p className="text-xs font-black uppercase tracking-widest">تحميل البروتوكول...</p>
+      </div>
+    );
+  }
+
+  const injectBar = (slotIdx: number, bar: any) => {
+    const newBars = [...workshopBars];
+    const uuid = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2, 11);
+    while (newBars.length <= slotIdx) {
+      newBars.push({ id: uuid, text: "", original: "" });
+    }
+    newBars[slotIdx] = { ...bar, original: bar.text };
+    setWorkshopBars(newBars);
+  };
+
+  return (
+    <div className="h-full flex flex-col gap-6 overflow-hidden">
+      {/* Beat Analysis Overview - PERMANENTLY VISIBLE */}
+      <div className="bg-bg-surface/30 border border-border-default rounded-[2.5rem] p-8 backdrop-blur-xl relative overflow-hidden shrink-0">
+        <div className="relative flex items-center justify-between">
+          <div className="flex items-center gap-8">
+            <div className="w-24 h-24 rounded-3xl bg-gold-400/10 border border-gold-400/20 flex flex-col items-center justify-center shadow-inner">
+               <span className="text-[10px] font-black text-gold-400/60 uppercase">BPM</span>
+               <span className="text-4xl font-black text-gold-400">{blueprint.bpm}</span>
+            </div>
+            <div className="space-y-3">
+              <div className="flex items-center gap-3">
+                <span className="px-3 py-1 bg-gold-400 text-bg-base text-[10px] font-black rounded-full uppercase tracking-[0.2em]">{blueprint.beatType}</span>
+                <span className="text-[10px] font-mono font-bold text-text-muted">{blueprint.subType}</span>
+                <span className="px-3 py-1 bg-quality-perfect/10 text-quality-perfect text-[10px] font-black rounded-full uppercase">Groove: {blueprint.groovePattern}</span>
+              </div>
+              <p className="text-xs text-text-secondary leading-relaxed max-w-xl font-medium">
+                تم تحليل البصمة الإيقاعية بنجاح. المخطط أدناه يوزع الطاقة (Energy Flow) ويقترح تقنيات الكتابة لكل بار بناءً على {blueprint.syllableCapacity} مقطع صوتي في الثانية.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-end gap-3 px-4 py-2 bg-bg-base/50 rounded-2xl border border-border-default text-text-primary">
+               <span className="text-[10px] font-black uppercase tracking-widest">Phoneme Focus</span>
+               <div className="flex gap-1.5">
+                  {(blueprint.phonemeRecommendations || []).map((p: string) => (
+                    <span key={p} className="w-6 h-6 rounded-lg bg-gold-400/20 text-gold-400 flex items-center justify-center text-[10px] font-black border border-gold-400/30">{p}</span>
+                  ))}
+               </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto custom-scrollbar space-y-10 pr-2">
+         {(blueprint.trackProtocol?.sections || []).map((section: any, sIdx: number) => (
+           <div key={sIdx} className="space-y-6">
+              <div className="flex items-center gap-4 sticky top-0 bg-bg-base/80 backdrop-blur-sm z-10 py-2">
+                 <div className={`px-6 py-2 rounded-2xl text-[10px] font-black uppercase tracking-widest shadow-xl border ${section.type === 'hook' ? 'bg-gold-400 text-bg-base border-gold-400' : 'bg-bg-elevated border-border-default text-text-primary'}`}>{section.type}</div>
+                 <div className="h-px flex-1 bg-border-default/50" />
+                 <div className="text-[10px] font-mono text-text-muted">{section.bars} UNIT MODULES</div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                 {(section.directives || []).map((dir: any, dIdx: number) => {
+                   const bar = workshopBars[dir.index];
+                   const isActive = activeIdx === dir.index;
+                   return (
+                     <div 
+                      key={dIdx} 
+                      onClick={() => setActiveIdx(dir.index)}
+                      className={`p-6 rounded-[2rem] border transition-all cursor-pointer group relative overflow-hidden ${isActive ? 'bg-gold-400/5 border-gold-400/60 ring-1 ring-gold-400/20' : 'bg-bg-surface/30 border-border-default hover:border-gold-400/30'}`}
+                     >
+                       <div className="flex items-start justify-between mb-5">
+                         <div className="flex items-center gap-4">
+                           <div className={`w-10 h-10 rounded-2xl flex items-center justify-center text-sm font-mono font-black border transition-all ${isActive ? 'bg-gold-400 text-bg-base border-gold-400 shadow-glow-sm' : 'bg-bg-base text-gold-400 border-border-default'}`}>{dir.index + 1}</div>
+                           <div>
+                              <div className="text-sm font-black text-text-primary group-hover:text-gold-400 transition-colors uppercase tracking-tight">{dir.recommendedTechnique}</div>
+                              <div className="text-[10px] font-bold text-text-muted mt-0.5">Syllables: {dir.syllableTarget} • Phoneme: {dir.phonemeFocus}</div>
+                           </div>
+                         </div>
+                         {dir.energyLevel === 'peak' && <Flame className="w-5 h-5 text-quality-low animate-pulse" />}
+                       </div>
+
+                       <div className={`min-h-[5rem] flex items-center justify-center border-2 border-dashed rounded-[1.5rem] bg-bg-base/30 group-hover:bg-bg-base/60 transition-all p-4 ${isActive ? 'border-gold-400/40' : 'border-border-default'}`}>
+                         {bar?.text ? (
+                           <p className="text-base font-black text-text-primary text-center px-4 leading-relaxed">{bar.text}</p>
+                         ) : (
+                           <div className="flex flex-col items-center gap-2 opacity-20 group-hover:opacity-100 transition-all">
+                              <Plus className="w-5 h-5 text-gold-400" />
+                              <span className="text-[10px] font-black uppercase tracking-widest text-gold-400">انقر للحقن أو التحرير</span>
+                           </div>
+                         )}
+                       </div>
+
+                       {/* Permanent Directive Details */}
+                       <div className="mt-5 p-4 bg-bg-base/40 rounded-2xl border border-border-default/30">
+                          <div className="text-[10px] text-gold-400 font-black uppercase tracking-widest mb-1.5 flex items-center gap-2">
+                             <Info className="w-3.5 h-3.5" /> إرشادات تنفيذ الفلو
+                          </div>
+                          <p className="text-xs text-text-secondary leading-relaxed font-bold">{dir.description}</p>
+                       </div>
+                     </div>
+                   );
+                 })}
+              </div>
+           </div>
+         ))}
+      </div>
+
+      {/* Direct Injection Pool */}
+      <div className="h-48 shrink-0 bg-bg-surface/30 border border-border-default rounded-[2.5rem] p-6 flex flex-col gap-4 backdrop-blur-xl">
+         <div className="flex items-center justify-between px-2">
+            <h4 className="text-xs font-black text-text-primary uppercase tracking-tight">مستودع الحقن السريع (Rapid Pulse Injector)</h4>
+            <span className="text-[9px] text-text-muted font-bold uppercase tracking-widest">Select repository unit to inject into slot</span>
+         </div>
+         <div className="flex-1 overflow-x-auto flex gap-4 pb-2 custom-scrollbar-h">
+           {(repoBars || []).slice(0, 15).map((b: any) => (
+             <button 
+              key={b.id} 
+              onClick={() => injectBar(activeIdx, b)}
+              className="w-64 shrink-0 bg-bg-base/50 border border-border-default rounded-2xl p-4 hover:border-gold-400/40 hover:bg-gold-400/[0.03] transition-all cursor-pointer group"
+             >
+               <p className="text-xs font-bold text-text-secondary line-clamp-2 leading-relaxed text-right">{b.text}</p>
+               <div className="flex items-center justify-between mt-4">
+                 <span className="text-[9px] font-mono font-black text-gold-400/60 bg-gold-400/5 px-2 py-0.5 rounded-lg border border-gold-400/10">{b.corePhoneme || '—'}</span>
+                 <Plus className="w-3.5 h-3.5 text-text-muted group-hover:text-gold-400" />
+               </div>
+             </button>
+           ))}
+         </div>
+      </div>
+    </div>
+  );
+}
+
+const LibraryView = () => {
+  const [activeTab, setActiveTab] = useState(CHS[0].id);
+
+  return (
+    <div className="h-full flex gap-8">
+      <div className="w-64 shrink-0 flex flex-col gap-3">
+        {CHS.map(c => (
+          <button
+            key={c.id}
+            onClick={() => setActiveTab(c.id)}
+            className={`w-full p-4 rounded-[1.5rem] text-right transition-all flex flex-col gap-1 border ${activeTab === c.id ? 'bg-gold-400 text-bg-base border-gold-400 shadow-glow-sm' : 'bg-bg-surface border-border-default text-text-primary hover:border-gold-400/30'}`}
+          >
+            <span className="text-xs font-black uppercase tracking-tight">{c.cat}</span>
+            <span className="text-[9px] font-mono font-bold opacity-60 uppercase">{c.techs.length} Techniques</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="flex-1 overflow-y-auto custom-scrollbar">
+        <div className="grid grid-cols-2 gap-6">
+          {CHS.find(c => c.id === activeTab)?.techs.map(t => (
+            <motion.div 
+              key={t.id}
+              initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }}
+              className="group p-6 bg-bg-surface/50 border border-border-default rounded-[2rem] hover:border-gold-400/40 transition-all flex flex-col justify-between"
+            >
+              <div>
+                <div className="flex items-center justify-between mb-4">
+                   <div className="w-10 h-10 rounded-2xl bg-bg-elevated flex items-center justify-center border border-border-default">
+                      <Zap className="w-5 h-5 text-gold-400" />
+                   </div>
+                   <div className="text-right">
+                      <h4 className="text-base font-black text-text-primary group-hover:text-gold-400 transition-colors uppercase tracking-tight">{t.name}</h4>
+                      <div className="text-[10px] font-mono font-bold text-text-muted uppercase">{t.en}</div>
+                   </div>
+                </div>
+                <p className="text-sm text-text-secondary leading-relaxed mb-6 font-medium">{t.desc}</p>
+              </div>
+              <div className="p-4 bg-bg-base/50 rounded-2xl border border-border-default border-dashed">
+                 <div className="text-[10px] text-text-muted font-bold uppercase tracking-widest mb-2 flex items-center gap-2">
+                    <Edit3 className="w-3 h-3" /> بصمة التنفيذ
+                 </div>
+                 <div className="text-sm font-bold text-gold-400 leading-relaxed italic">"{t.ex}"</div>
+              </div>
+            </motion.div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const FlowMapper = ({ bars }: any) => {
+  return (
+    <div className="p-6 bg-bg-surface/30 border border-border-default rounded-3xl backdrop-blur-md">
+       <div className="flex items-center gap-3 mb-6">
+          <Activity className="w-5 h-5 text-quality-perfect" />
+          <h3 className="text-sm font-black text-text-primary uppercase tracking-[0.2em]">Flow Synergy Map</h3>
+       </div>
+       <div className="flex gap-1 h-12 items-end">
+          {bars.map((b: any, i: number) => {
+            const h = b.text.length > 0 ? Math.min(100, b.text.length * 2) : 10;
+            return (
+              <motion.div
+                key={b.id}
+                initial={{ height: 0 }}
+                animate={{ height: `${h}%` }}
+                className={`flex-1 rounded-t-sm transition-all ${b.text.length > 50 ? 'bg-quality-perfect' : b.text.length > 0 ? 'bg-gold-400' : 'bg-bg-elevated'}`}
+              />
+            );
+          })}
+       </div>
+    </div>
+  );
+};
